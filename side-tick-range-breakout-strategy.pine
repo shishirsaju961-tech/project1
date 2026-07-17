@@ -1,0 +1,129 @@
+//@version=6
+// SIDE TICK — Range Breakout STRATEGY (community rebuild)
+//
+// Open-source reconstruction of the closed-source TradingView strategy
+// "SIDE TICK - Range Breakout STRATEGY" by SideTick, rebuilt from its
+// published description. It is NOT the original code.
+//
+// Methodology (per the published description):
+//   1. One reference candle per session, defined by a user-set hour and
+//      minute. Its High and Low are recorded as the reference range.
+//   2. A stop-buy is placed above the High and a stop-sell below the Low
+//      simultaneously. Whichever breaks first triggers the trade; the
+//      opposite pending order is cancelled (OCA).
+//   3. Stop-loss = the opposite boundary of the reference range.
+//   4. Take-profit = entry ± (range width × Risk-Reward multiplier).
+//   5. One trade per session; once triggered, no new entries.
+//   6. If neither TP nor SL is hit, the position is force-closed X minutes
+//      before session end — no overnight carryover.
+
+strategy("SIDE TICK — Range Breakout STRATEGY (rebuild)",
+     shorttitle = "ST Range Breakout",
+     overlay = true,
+     initial_capital = 50000,
+     currency = currency.INR,
+     default_qty_type = strategy.fixed,
+     default_qty_value = 1,
+     commission_type = strategy.commission.percent,
+     commission_value = 0.03,
+     slippage = 2,
+     process_orders_on_close = true,
+     calc_on_every_tick = false)
+
+// ─────────────────────────── Inputs ───────────────────────────
+qtyLots  = input.int(1, "Trade Quantity (Lots / Contracts)", minval = 1)
+refHour  = input.int(9, "Reference Candle Hour (24h)", minval = 0, maxval = 23)
+refMin   = input.int(15, "Reference Candle Minute", minval = 0, maxval = 59)
+rrMult   = input.float(2.0, "Risk-Reward Multiplier", minval = 0.1, step = 0.5)
+
+sessOpt = input.string("NSE/BSE (9:15-15:30)", "Market / Session",
+     options = ["NSE/BSE (9:15-15:30)", "NYSE/NASDAQ (9:30-16:00)", "LSE (8:00-16:30)",
+     "TSE (9:00-15:00)", "HKEX (9:30-16:00)", "SGX (9:00-17:00)", "ASX (10:00-16:00)",
+     "EUR (9:00-17:30)", "Crypto (24h)", "Custom"],
+     tooltip = "Session hours are interpreted in the chart symbol's exchange timezone.")
+
+cStartH = input.int(9, "Custom Start Hour", minval = 0, maxval = 23)
+cStartM = input.int(15, "Custom Start Minute", minval = 0, maxval = 59)
+cEndH   = input.int(15, "Custom End Hour", minval = 0, maxval = 24)
+cEndM   = input.int(30, "Custom End Minute", minval = 0, maxval = 59)
+
+eodOffset = input.int(15, "Close X mins before session end", minval = 0,
+     tooltip = "Open positions are force-closed and pending orders cancelled this many minutes before the session ends.")
+
+// ─────────────────────────── Session bounds (minutes since midnight) ───────────────────────────
+sessStart = switch sessOpt
+    "NSE/BSE (9:15-15:30)"     => 9 * 60 + 15
+    "NYSE/NASDAQ (9:30-16:00)" => 9 * 60 + 30
+    "LSE (8:00-16:30)"         => 8 * 60
+    "TSE (9:00-15:00)"         => 9 * 60
+    "HKEX (9:30-16:00)"        => 9 * 60 + 30
+    "SGX (9:00-17:00)"         => 9 * 60
+    "ASX (10:00-16:00)"        => 10 * 60
+    "EUR (9:00-17:30)"         => 9 * 60
+    "Crypto (24h)"             => 0
+    => cStartH * 60 + cStartM
+
+sessEnd = switch sessOpt
+    "NSE/BSE (9:15-15:30)"     => 15 * 60 + 30
+    "NYSE/NASDAQ (9:30-16:00)" => 16 * 60
+    "LSE (8:00-16:30)"         => 16 * 60 + 30
+    "TSE (9:00-15:00)"         => 15 * 60
+    "HKEX (9:30-16:00)"        => 16 * 60
+    "SGX (9:00-17:00)"         => 17 * 60
+    "ASX (10:00-16:00)"        => 16 * 60
+    "EUR (9:00-17:30)"         => 17 * 60 + 30
+    "Crypto (24h)"             => 24 * 60
+    => cEndH * 60 + cEndM
+
+// `hour`/`minute` built-ins use the exchange timezone of the chart symbol.
+curMin    = hour * 60 + minute
+cutoffMin = sessEnd - eodOffset
+inSession = curMin >= sessStart and curMin < sessEnd
+
+// ─────────────────────────── Session state ───────────────────────────
+var float refHigh = na
+var float refLow  = na
+var bool  placed  = false
+
+newDay = ta.change(time("D")) != 0
+if newDay
+    refHigh := na
+    refLow := na
+    placed := false
+    strategy.cancel_all()
+
+// ─────────────────────────── Reference candle & bracket orders ───────────────────────────
+isRefCandle = inSession and hour == refHour and minute == refMin
+tick = syminfo.mintick
+
+if isRefCandle and not placed and curMin < cutoffMin
+    refHigh := high
+    refLow := low
+    placed := true
+    rangeW = refHigh - refLow
+    if rangeW > 0
+        longStop  = refHigh + tick
+        shortStop = refLow - tick
+        strategy.entry("Long", strategy.long, qty = qtyLots, stop = longStop,
+             oca_name = "STRange", oca_type = strategy.oca.cancel)
+        strategy.entry("Short", strategy.short, qty = qtyLots, stop = shortStop,
+             oca_name = "STRange", oca_type = strategy.oca.cancel)
+        // SL at the opposite range boundary; TP at entry ± range width × RR.
+        strategy.exit("Long exit", "Long", stop = refLow, limit = longStop + rangeW * rrMult)
+        strategy.exit("Short exit", "Short", stop = refHigh, limit = shortStop - rangeW * rrMult)
+
+// ─────────────────────────── EOD forced close ───────────────────────────
+if curMin >= cutoffMin
+    strategy.cancel_all()
+    if strategy.position_size != 0
+        strategy.close_all(comment = "EOD close")
+
+// ─────────────────────────── Visuals ───────────────────────────
+// Black triangle marks the reference candle for each session day.
+refMark = placed and not placed[1]
+plotshape(refMark, "Reference candle", shape.triangledown, location.abovebar,
+     color.new(color.black, 0), size = size.small)
+
+showLevels = placed and curMin < sessEnd
+plot(showLevels ? refHigh : na, "Reference high", color.new(color.teal, 0), 2, plot.style_linebr)
+plot(showLevels ? refLow : na, "Reference low", color.new(color.red, 0), 2, plot.style_linebr)

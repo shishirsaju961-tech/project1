@@ -4,16 +4,14 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Repository Status
 
-This repository (`shishirsaju961-tech/project1`) is currently empty — it contains no source code, build configuration, tests, or README yet. This CLAUDE.md was created as the repository's first file.
+This repository contains TradingView Pine Script strategies. There is no build system, package manager, or test suite — Pine Script only compiles and runs inside TradingView's Pine Editor, so changes are verified by pasting the script into a TradingView chart.
 
-## Guidance for Future Sessions
+## Contents
 
-Since there is no code to document yet, there are no build, lint, or test commands and no architecture to describe.
+- `side-tick-range-breakout-strategy.pine` — Pine Script v6 strategy: an open-source rebuild of the closed-source "SIDE TICK - Range Breakout STRATEGY". A single user-timed reference candle sets a high/low range; simultaneous OCA stop-buy/stop-sell orders bracket it, the stop-loss is the opposite range boundary, and the take-profit is `entry ± (range width × RR)`. One trade per session with a forced EOD flat before session close. See `README.md` for usage.
 
-When code is added to this repository, update this file to include:
+## Conventions
 
-1. **Commands** — how to install dependencies, build, lint, run tests (including a single test), and run the application.
-2. **Architecture** — the high-level structure and how the major pieces fit together, focusing on what requires reading multiple files to understand.
-3. **Conventions** — any project-specific patterns, tooling choices, or workflows that differ from defaults.
-
-Until then, treat this as a greenfield project: confirm language, framework, and tooling choices with the user before scaffolding anything.
+- Target Pine Script v6 (`//@version=6`) for new scripts.
+- Session inputs (`input.session`) are interpreted in the chart symbol's exchange timezone.
+- Strategies use `process_orders_on_close = true`, so entry prices in sizing math are the signal bar's close.
