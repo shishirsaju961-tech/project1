@@ -1,206 +1,129 @@
 //@version=6
 // SIDE TICK — Range Breakout STRATEGY (community rebuild)
 //
-// This is an open-source reconstruction of the closed-source TradingView
-// strategy "SIDE TICK - Range Breakout STRATEGY" by SideTick, rebuilt from
-// its published description. It is NOT the original code.
+// Open-source reconstruction of the closed-source TradingView strategy
+// "SIDE TICK - Range Breakout STRATEGY" by SideTick, rebuilt from its
+// published description. It is NOT the original code.
 //
-// Core idea: a time-defined reference window (e.g. the opening candle)
-// establishes a high/low range for the day. Confirmed closes beyond that
-// range trigger breakout trades, with an ATR-buffered stop on the far side
-// of the range and a risk-to-reward based target. Optional EMA-200 trend
-// and ADX strength filters, session gating, risk-based position sizing,
-// max-trades-per-day, cooldown, and time-based exits keep it measurable.
+// Methodology (per the published description):
+//   1. One reference candle per session, defined by a user-set hour and
+//      minute. Its High and Low are recorded as the reference range.
+//   2. A stop-buy is placed above the High and a stop-sell below the Low
+//      simultaneously. Whichever breaks first triggers the trade; the
+//      opposite pending order is cancelled (OCA).
+//   3. Stop-loss = the opposite boundary of the reference range.
+//   4. Take-profit = entry ± (range width × Risk-Reward multiplier).
+//   5. One trade per session; once triggered, no new entries.
+//   6. If neither TP nor SL is hit, the position is force-closed X minutes
+//      before session end — no overnight carryover.
 
 strategy("SIDE TICK — Range Breakout STRATEGY (rebuild)",
      shorttitle = "ST Range Breakout",
      overlay = true,
-     initial_capital = 100000,
+     initial_capital = 50000,
+     currency = currency.INR,
+     default_qty_type = strategy.fixed,
+     default_qty_value = 1,
+     commission_type = strategy.commission.percent,
+     commission_value = 0.03,
+     slippage = 2,
      process_orders_on_close = true,
      calc_on_every_tick = false)
 
 // ─────────────────────────── Inputs ───────────────────────────
-grpRange = "Reference range"
-rangeSess = input.session("0915-0920", "Range window (reference candle)", group = grpRange,
-     tooltip = "The high/low made inside this window defines the day's breakout range. Set it to a single candle of your chart timeframe for a one-candle reference.")
-tradeSess = input.session("0920-1500", "Trading window", group = grpRange,
-     tooltip = "Entries are only taken inside this window. Open positions are closed when it ends.")
+qtyLots  = input.int(1, "Trade Quantity (Lots / Contracts)", minval = 1)
+refHour  = input.int(9, "Reference Candle Hour (24h)", minval = 0, maxval = 23)
+refMin   = input.int(15, "Reference Candle Minute", minval = 0, maxval = 59)
+rrMult   = input.float(2.0, "Risk-Reward Multiplier", minval = 0.1, step = 0.5)
 
-grpEntry = "Entries"
-entryMode  = input.string("Breakout close", "Entry mode", options = ["Breakout close", "Breakout + retest"], group = grpEntry)
-allowLong  = input.bool(true, "Allow longs", group = grpEntry)
-allowShort = input.bool(true, "Allow shorts", group = grpEntry)
-retestTolAtr = input.float(0.25, "Retest tolerance (× ATR)", minval = 0.0, step = 0.05, group = grpEntry,
-     tooltip = "Breakout + retest mode: after a confirmed breakout, enter when price pulls back to within this many ATRs of the broken level and closes back beyond it.")
+sessOpt = input.string("NSE/BSE (9:15-15:30)", "Market / Session",
+     options = ["NSE/BSE (9:15-15:30)", "NYSE/NASDAQ (9:30-16:00)", "LSE (8:00-16:30)",
+     "TSE (9:00-15:00)", "HKEX (9:30-16:00)", "SGX (9:00-17:00)", "ASX (10:00-16:00)",
+     "EUR (9:00-17:30)", "Crypto (24h)", "Custom"],
+     tooltip = "Session hours are interpreted in the chart symbol's exchange timezone.")
 
-grpRisk = "Risk & exits"
-atrLen    = input.int(14, "ATR length", minval = 1, group = grpRisk)
-slAtrBuff = input.float(0.5, "Stop buffer (× ATR beyond range)", minval = 0.0, step = 0.1, group = grpRisk)
-rr        = input.float(2.0, "Risk : reward", minval = 0.1, step = 0.25, group = grpRisk)
-riskPct   = input.float(1.0, "Risk per trade (% of equity)", minval = 0.01, step = 0.25, group = grpRisk)
-useBarExit = input.bool(true, "Time-based exit", group = grpRisk)
-maxBarsInTrade = input.int(30, "Max bars in trade", minval = 1, group = grpRisk)
+cStartH = input.int(9, "Custom Start Hour", minval = 0, maxval = 23)
+cStartM = input.int(15, "Custom Start Minute", minval = 0, maxval = 59)
+cEndH   = input.int(15, "Custom End Hour", minval = 0, maxval = 24)
+cEndM   = input.int(30, "Custom End Minute", minval = 0, maxval = 59)
 
-grpFilter = "Filters"
-useEma  = input.bool(true, "EMA trend filter (long above / short below)", group = grpFilter)
-emaLen  = input.int(200, "EMA length", minval = 1, group = grpFilter)
-useAdx  = input.bool(false, "ADX strength filter", group = grpFilter)
-adxLen  = input.int(14, "ADX length", minval = 1, group = grpFilter)
-adxMin  = input.float(20.0, "Minimum ADX", minval = 0.0, step = 1.0, group = grpFilter)
+eodOffset = input.int(15, "Close X mins before session end", minval = 0,
+     tooltip = "Open positions are force-closed and pending orders cancelled this many minutes before the session ends.")
 
-grpLimits = "Trade limits"
-maxPerDay = input.int(2, "Max trades per day", minval = 1, group = grpLimits)
-cooldown  = input.int(5, "Cooldown bars between entries", minval = 0, group = grpLimits)
+// ─────────────────────────── Session bounds (minutes since midnight) ───────────────────────────
+sessStart = switch sessOpt
+    "NSE/BSE (9:15-15:30)"     => 9 * 60 + 15
+    "NYSE/NASDAQ (9:30-16:00)" => 9 * 60 + 30
+    "LSE (8:00-16:30)"         => 8 * 60
+    "TSE (9:00-15:00)"         => 9 * 60
+    "HKEX (9:30-16:00)"        => 9 * 60 + 30
+    "SGX (9:00-17:00)"         => 9 * 60
+    "ASX (10:00-16:00)"        => 10 * 60
+    "EUR (9:00-17:30)"         => 9 * 60
+    "Crypto (24h)"             => 0
+    => cStartH * 60 + cStartM
 
-grpUi = "Display"
-showDash = input.bool(true, "Show dashboard", group = grpUi)
+sessEnd = switch sessOpt
+    "NSE/BSE (9:15-15:30)"     => 15 * 60 + 30
+    "NYSE/NASDAQ (9:30-16:00)" => 16 * 60
+    "LSE (8:00-16:30)"         => 16 * 60 + 30
+    "TSE (9:00-15:00)"         => 15 * 60
+    "HKEX (9:30-16:00)"        => 16 * 60
+    "SGX (9:00-17:00)"         => 17 * 60
+    "ASX (10:00-16:00)"        => 16 * 60
+    "EUR (9:00-17:30)"         => 17 * 60 + 30
+    "Crypto (24h)"             => 24 * 60
+    => cEndH * 60 + cEndM
 
-// ─────────────────────────── Indicators ───────────────────────────
-atr = ta.atr(atrLen)
-emaTrend = ta.ema(close, emaLen)
-[diPlus, diMinus, adxVal] = ta.dmi(adxLen, adxLen)
+// `hour`/`minute` built-ins use the exchange timezone of the chart symbol.
+curMin    = hour * 60 + minute
+cutoffMin = sessEnd - eodOffset
+inSession = curMin >= sessStart and curMin < sessEnd
 
-// ─────────────────────────── Daily state ───────────────────────────
-var float rHi = na
-var float rLo = na
-var bool  rangeDone = false
-var int   tradesToday = 0
-var bool  longTaken = false
-var bool  shortTaken = false
-var string pendingRetest = na
-var int   lastEntryBar = -100000
+// ─────────────────────────── Session state ───────────────────────────
+var float refHigh = na
+var float refLow  = na
+var bool  placed  = false
 
 newDay = ta.change(time("D")) != 0
 if newDay
-    rHi := na
-    rLo := na
-    rangeDone := false
-    tradesToday := 0
-    longTaken := false
-    shortTaken := false
-    pendingRetest := na
+    refHigh := na
+    refLow := na
+    placed := false
+    strategy.cancel_all()
 
-// Build the reference range while inside the range window.
-inRangeWin = not na(time(timeframe.period, rangeSess))
-if inRangeWin
-    rHi := na(rHi) ? high : math.max(rHi, high)
-    rLo := na(rLo) ? low : math.min(rLo, low)
-if not inRangeWin and inRangeWin[1] and not na(rHi)
-    rangeDone := true
+// ─────────────────────────── Reference candle & bracket orders ───────────────────────────
+isRefCandle = inSession and hour == refHour and minute == refMin
+tick = syminfo.mintick
 
-// ─────────────────────────── Signals ───────────────────────────
-inTradeWin = not na(time(timeframe.period, tradeSess))
+if isRefCandle and not placed and curMin < cutoffMin
+    refHigh := high
+    refLow := low
+    placed := true
+    rangeW = refHigh - refLow
+    if rangeW > 0
+        longStop  = refHigh + tick
+        shortStop = refLow - tick
+        strategy.entry("Long", strategy.long, qty = qtyLots, stop = longStop,
+             oca_name = "STRange", oca_type = strategy.oca.cancel)
+        strategy.entry("Short", strategy.short, qty = qtyLots, stop = shortStop,
+             oca_name = "STRange", oca_type = strategy.oca.cancel)
+        // SL at the opposite range boundary; TP at entry ± range width × RR.
+        strategy.exit("Long exit", "Long", stop = refLow, limit = longStop + rangeW * rrMult)
+        strategy.exit("Short exit", "Short", stop = refHigh, limit = shortStop - rangeW * rrMult)
 
-brokeUp = rangeDone and ta.crossover(close, rHi)
-brokeDn = rangeDone and ta.crossunder(close, rLo)
-
-longSig = false
-shortSig = false
-if entryMode == "Breakout close"
-    longSig := brokeUp and not longTaken
-    shortSig := brokeDn and not shortTaken
-else
-    // Arm a retest after the first confirmed breakout of each side.
-    if brokeUp and not longTaken and na(pendingRetest)
-        pendingRetest := "long"
-    if brokeDn and not shortTaken and na(pendingRetest)
-        pendingRetest := "short"
-    if pendingRetest == "long"
-        if low <= rHi + retestTolAtr * atr and close > rHi
-            longSig := true
-            pendingRetest := na
-        else if close < rLo
-            pendingRetest := na
-    else if pendingRetest == "short"
-        if high >= rLo - retestTolAtr * atr and close < rLo
-            shortSig := true
-            pendingRetest := na
-        else if close > rHi
-            pendingRetest := na
-
-longFilterOk  = (not useEma or close > emaTrend) and (not useAdx or adxVal >= adxMin)
-shortFilterOk = (not useEma or close < emaTrend) and (not useAdx or adxVal >= adxMin)
-
-canTrade = rangeDone and inTradeWin and strategy.position_size == 0 and
-     tradesToday < maxPerDay and (bar_index - lastEntryBar) >= cooldown
-
-// ─────────────────────────── Entries & exits ───────────────────────────
-var float actEntry = na
-var float actSL = na
-var float actTP = na
-
-if canTrade and allowLong and longSig and longFilterOk
-    slPrice = rLo - slAtrBuff * atr
-    riskPerUnit = close - slPrice
-    if riskPerUnit > 0
-        qty = strategy.equity * riskPct / 100 / riskPerUnit
-        strategy.entry("Long", strategy.long, qty = qty)
-        strategy.exit("Long exit", "Long", stop = slPrice, limit = close + rr * riskPerUnit)
-        actEntry := close
-        actSL := slPrice
-        actTP := close + rr * riskPerUnit
-        tradesToday += 1
-        lastEntryBar := bar_index
-        longTaken := true
-
-if canTrade and allowShort and shortSig and shortFilterOk
-    slPrice = rHi + slAtrBuff * atr
-    riskPerUnit = slPrice - close
-    if riskPerUnit > 0
-        qty = strategy.equity * riskPct / 100 / riskPerUnit
-        strategy.entry("Short", strategy.short, qty = qty)
-        strategy.exit("Short exit", "Short", stop = slPrice, limit = close - rr * riskPerUnit)
-        actEntry := close
-        actSL := slPrice
-        actTP := close - rr * riskPerUnit
-        tradesToday += 1
-        lastEntryBar := bar_index
-        shortTaken := true
-
-// Time-based exit: cap the holding period so results stay measurable.
-if useBarExit and strategy.opentrades > 0
-    if bar_index - strategy.opentrades.entry_bar_index(strategy.opentrades - 1) >= maxBarsInTrade
-        strategy.close_all(comment = "Time exit")
-
-// End-of-session flat: never hold past the trading window.
-if strategy.position_size != 0 and not inTradeWin
-    strategy.close_all(comment = "EOD exit")
-
-// Clear the active trade levels once flat.
-if strategy.position_size == 0 and strategy.position_size[1] != 0
-    actEntry := na
-    actSL := na
-    actTP := na
+// ─────────────────────────── EOD forced close ───────────────────────────
+if curMin >= cutoffMin
+    strategy.cancel_all()
+    if strategy.position_size != 0
+        strategy.close_all(comment = "EOD close")
 
 // ─────────────────────────── Visuals ───────────────────────────
-plot(rangeDone ? rHi : na, "Range high", color.new(color.teal, 0), 2, plot.style_linebr)
-plot(rangeDone ? rLo : na, "Range low", color.new(color.red, 0), 2, plot.style_linebr)
-plot(useEma ? emaTrend : na, "EMA trend", color.new(color.orange, 30))
+// Black triangle marks the reference candle for each session day.
+refMark = placed and not placed[1]
+plotshape(refMark, "Reference candle", shape.triangledown, location.abovebar,
+     color.new(color.black, 0), size = size.small)
 
-plot(actEntry, "Entry", color.new(color.blue, 0), 1, plot.style_linebr)
-plot(actSL, "Stop loss", color.new(color.red, 40), 1, plot.style_linebr)
-plot(actTP, "Take profit", color.new(color.green, 40), 1, plot.style_linebr)
-
-plotshape(longSig and canTrade and longFilterOk and allowLong, "Long signal",
-     shape.triangleup, location.belowbar, color.new(color.green, 0), size = size.small)
-plotshape(shortSig and canTrade and shortFilterOk and allowShort, "Short signal",
-     shape.triangledown, location.abovebar, color.new(color.red, 0), size = size.small)
-
-// ─────────────────────────── Dashboard ───────────────────────────
-var table dash = table.new(position.top_right, 2, 7, bgcolor = color.new(color.black, 80), border_width = 1, border_color = color.new(color.gray, 60))
-if showDash and barstate.islast
-    winRate = strategy.closedtrades > 0 ? 100.0 * strategy.wintrades / strategy.closedtrades : na
-    table.cell(dash, 0, 0, "ST Range Breakout", text_color = color.white, text_size = size.small)
-    table.cell(dash, 1, 0, entryMode, text_color = color.gray, text_size = size.small)
-    table.cell(dash, 0, 1, "Trades today", text_color = color.gray, text_size = size.small)
-    table.cell(dash, 1, 1, str.tostring(tradesToday) + " / " + str.tostring(maxPerDay), text_color = color.white, text_size = size.small)
-    table.cell(dash, 0, 2, "Closed trades", text_color = color.gray, text_size = size.small)
-    table.cell(dash, 1, 2, str.tostring(strategy.closedtrades), text_color = color.white, text_size = size.small)
-    table.cell(dash, 0, 3, "Win rate", text_color = color.gray, text_size = size.small)
-    table.cell(dash, 1, 3, na(winRate) ? "—" : str.tostring(winRate, "#.#") + "%", text_color = color.white, text_size = size.small)
-    table.cell(dash, 0, 4, "Net profit", text_color = color.gray, text_size = size.small)
-    table.cell(dash, 1, 4, str.tostring(strategy.netprofit, "#.##"), text_color = strategy.netprofit >= 0 ? color.green : color.red, text_size = size.small)
-    table.cell(dash, 0, 5, "EMA filter", text_color = color.gray, text_size = size.small)
-    table.cell(dash, 1, 5, useEma ? (close > emaTrend ? "Bullish" : "Bearish") : "Off", text_color = color.white, text_size = size.small)
-    table.cell(dash, 0, 6, "ADX", text_color = color.gray, text_size = size.small)
-    table.cell(dash, 1, 6, (useAdx ? str.tostring(adxVal, "#.#") + " / min " + str.tostring(adxMin, "#") : "Off"), text_color = color.white, text_size = size.small)
+showLevels = placed and curMin < sessEnd
+plot(showLevels ? refHigh : na, "Reference high", color.new(color.teal, 0), 2, plot.style_linebr)
+plot(showLevels ? refLow : na, "Reference low", color.new(color.red, 0), 2, plot.style_linebr)

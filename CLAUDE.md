@@ -8,7 +8,7 @@ This repository contains TradingView Pine Script strategies. There is no build s
 
 ## Contents
 
-- `side-tick-range-breakout-strategy.pine` — Pine Script v6 strategy: an open-source rebuild of the closed-source "SIDE TICK - Range Breakout STRATEGY". A time-defined session window sets a daily high/low range; confirmed closes beyond it trigger breakout (or breakout-plus-retest) trades with ATR-buffered stops, risk-reward targets, equity-percent position sizing, EMA/ADX filters, and per-day trade limits. See `README.md` for usage.
+- `side-tick-range-breakout-strategy.pine` — Pine Script v6 strategy: an open-source rebuild of the closed-source "SIDE TICK - Range Breakout STRATEGY". A single user-timed reference candle sets a high/low range; simultaneous OCA stop-buy/stop-sell orders bracket it, the stop-loss is the opposite range boundary, and the take-profit is `entry ± (range width × RR)`. One trade per session with a forced EOD flat before session close. See `README.md` for usage.
 
 ## Conventions
 
